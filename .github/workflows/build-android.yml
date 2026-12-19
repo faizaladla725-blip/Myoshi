@@ -31,8 +31,53 @@ jobs:
           channel: stable
           cache: true
 
+      # Mandiri: tidak butuh folder tool/. Membuat android/ bila belum ada,
+      # lalu menambah izin INTERNET dan deep link login Supabase/Google.
       - name: Siapkan project Android
-        run: bash tool/setup_android.sh
+        run: |
+          mkdir -p assets/images assets/icons
+
+          if [ ! -d android ]; then
+            backup="$(mktemp -d)"
+            cp -r lib "$backup/lib"
+            cp pubspec.yaml "$backup/pubspec.yaml"
+
+            flutter create --platforms=android --org com.myoshiku --project-name myoshiku .
+
+            rm -rf lib && cp -r "$backup/lib" lib
+            cp "$backup/pubspec.yaml" pubspec.yaml
+            rm -f test/widget_test.dart
+          fi
+
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          path = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          if not path.exists():
+              sys.exit("AndroidManifest.xml tidak ditemukan")
+          s = path.read_text(encoding="utf-8")
+
+          s = s.replace('android:label="myoshiku"', 'android:label="MYOSHIKU"')
+
+          if "android.permission.INTERNET" not in s:
+              s = re.sub(
+                  r"(<manifest[^>]*>)",
+                  r'\1\n    <uses-permission android:name="android.permission.INTERNET"/>',
+                  s, count=1)
+
+          if "io.supabase.myoshiku" not in s:
+              intent = (
+                  "            <intent-filter>\n"
+                  '                <action android:name="android.intent.action.VIEW" />\n'
+                  '                <category android:name="android.intent.category.DEFAULT" />\n'
+                  '                <category android:name="android.intent.category.BROWSABLE" />\n'
+                  '                <data android:scheme="io.supabase.myoshiku" android:host="login-callback" />\n'
+                  "            </intent-filter>\n")
+              s = s.replace("        </activity>", intent + "        </activity>", 1)
+
+          path.write_text(s, encoding="utf-8")
+          print("AndroidManifest.xml siap")
+          PY
 
       - name: Install dependencies
         run: flutter pub get
@@ -41,7 +86,12 @@ jobs:
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Test
-        run: flutter test
+        run: |
+          if [ -d test ]; then
+            flutter test
+          else
+            echo "Tidak ada folder test, dilewati."
+          fi
 
       - name: Buat env.json dari GitHub Secrets
         env:
