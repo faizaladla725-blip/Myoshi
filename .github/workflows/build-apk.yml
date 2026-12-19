@@ -21,46 +21,49 @@ jobs:
           channel: stable
           cache: true
 
-      # Folder assets didaftarkan di pubspec.yaml, jadi harus ada
-      - name: Pastikan folder assets ada
-        run: mkdir -p assets/images assets/icons
-
       # Buat folder android/ kalau belum ada di repo
       - name: Generate android folder if missing
         run: |
           if [ ! -d android ]; then
-            backup="$(mktemp -d)"
-            cp -r lib "$backup/lib"
-            cp pubspec.yaml "$backup/pubspec.yaml"
-
             flutter create . --platforms=android --org com.myoshiku --project-name myoshiku
-
-            # Pulihkan kode kita bila tertimpa template, buang test bawaan template
-            rm -rf lib && cp -r "$backup/lib" lib
-            cp "$backup/pubspec.yaml" pubspec.yaml
-            rm -f test/widget_test.dart
           fi
 
-      # Izin internet, nama aplikasi, dan deep link login Supabase/Google
+      # Sesuaikan konfigurasi android untuk plugin yang dipakai aplikasi
       - name: Patch android config
         run: |
           python3 - << 'PY'
-          import re
+          import re, os, glob
 
+          # 1) build.gradle(.kts) modul app
+          path = next((p for p in ["android/app/build.gradle.kts", "android/app/build.gradle"] if os.path.exists(p)), None)
+          if not path:
+              raise SystemExit("build.gradle app tidak ditemukan")
+          s = open(path).read()
+          kts = path.endswith(".kts")
+
+          if "myoshiku-patched" not in s:
+              if kts:
+                  s = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", s, count=1)
+                  s = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 24", s)
+                  s += '\n// myoshiku-patched\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+              else:
+                  s = re.sub(r"(compileOptions\s*\{)", r"\1\n        coreLibraryDesugaringEnabled true", s, count=1)
+                  s = re.sub(r"minSdkVersion\s+flutter\.minSdkVersion", "minSdkVersion 24", s)
+                  s += "\n// myoshiku-patched\ndependencies {\n    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n}\n"
+              open(path, "w").write(s)
+
+          # 2) AndroidManifest: izin + nama aplikasi
           mp = "android/app/src/main/AndroidManifest.xml"
           m = open(mp).read()
-
-          # izin INTERNET (template hanya menaruhnya di debug/profile)
-          if "android.permission.INTERNET" not in m:
-              m = re.sub(
-                  r"(<manifest[^>]*>)",
-                  r'\1\n    <uses-permission android:name="android.permission.INTERNET"/>',
-                  m, count=1)
-
-          # nama aplikasi di launcher
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+          ]
+          add = "".join(f'\n    <uses-permission android:name="{p}"/>' for p in perms if p not in m)
+          m = re.sub(r"(<manifest[^>]*>)", r"\1" + add, m, count=1)
           m = re.sub(r'android:label="[^"]*"', 'android:label="MYOSHIKU"', m, count=1)
-
-          # deep link: io.supabase.myoshiku://login-callback/
           if "io.supabase.myoshiku" not in m:
               intent = (
                   '<intent-filter>\n'
@@ -71,23 +74,18 @@ jobs:
                   '            </intent-filter>\n        '
               )
               m = m.replace("</activity>", intent + "</activity>", 1)
-
           open(mp, "w").write(m)
-          print("patched", mp)
+          print("patched", path, mp)
           PY
 
       - run: flutter pub get
 
       - name: Build APK
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
           set -o pipefail
           flutter build apk --release \
-            --build-number=${{ github.run_number }} \
-            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
-            --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" 2>&1 | tee build.log
+            --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }} \
+            --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }} 2>&1 | tee build.log
 
       # Kalau gagal: tampilkan ringkasan error di halaman Summary run
       - name: Ringkasan error
