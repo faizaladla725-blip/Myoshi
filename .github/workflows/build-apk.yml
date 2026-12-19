@@ -1,0 +1,112 @@
+name: Build APK MYOSHIKU
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # Folder assets didaftarkan di pubspec.yaml, jadi harus ada
+      - name: Pastikan folder assets ada
+        run: mkdir -p assets/images assets/icons
+
+      # Buat folder android/ kalau belum ada di repo
+      - name: Generate android folder if missing
+        run: |
+          if [ ! -d android ]; then
+            backup="$(mktemp -d)"
+            cp -r lib "$backup/lib"
+            cp pubspec.yaml "$backup/pubspec.yaml"
+
+            flutter create . --platforms=android --org com.myoshiku --project-name myoshiku
+
+            # Pulihkan kode kita bila tertimpa template, buang test bawaan template
+            rm -rf lib && cp -r "$backup/lib" lib
+            cp "$backup/pubspec.yaml" pubspec.yaml
+            rm -f test/widget_test.dart
+          fi
+
+      # Izin internet, nama aplikasi, dan deep link login Supabase/Google
+      - name: Patch android config
+        run: |
+          python3 - << 'PY'
+          import re
+
+          mp = "android/app/src/main/AndroidManifest.xml"
+          m = open(mp).read()
+
+          # izin INTERNET (template hanya menaruhnya di debug/profile)
+          if "android.permission.INTERNET" not in m:
+              m = re.sub(
+                  r"(<manifest[^>]*>)",
+                  r'\1\n    <uses-permission android:name="android.permission.INTERNET"/>',
+                  m, count=1)
+
+          # nama aplikasi di launcher
+          m = re.sub(r'android:label="[^"]*"', 'android:label="MYOSHIKU"', m, count=1)
+
+          # deep link: io.supabase.myoshiku://login-callback/
+          if "io.supabase.myoshiku" not in m:
+              intent = (
+                  '<intent-filter>\n'
+                  '                <action android:name="android.intent.action.VIEW" />\n'
+                  '                <category android:name="android.intent.category.DEFAULT" />\n'
+                  '                <category android:name="android.intent.category.BROWSABLE" />\n'
+                  '                <data android:scheme="io.supabase.myoshiku" android:host="login-callback" />\n'
+                  '            </intent-filter>\n        '
+              )
+              m = m.replace("</activity>", intent + "</activity>", 1)
+
+          open(mp, "w").write(m)
+          print("patched", mp)
+          PY
+
+      - run: flutter pub get
+
+      - name: Build APK
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -o pipefail
+          flutter build apk --release \
+            --build-number=${{ github.run_number }} \
+            --dart-define=SUPABASE_URL="$SUPABASE_URL" \
+            --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY" 2>&1 | tee build.log
+
+      # Kalau gagal: tampilkan ringkasan error di halaman Summary run
+      - name: Ringkasan error
+        if: failure()
+        run: |
+          {
+            echo '## Ringkasan error build'
+            echo '```'
+            grep -nE "error:|Error:|What went wrong|FAILURE|requires|Execution failed|Could not|not found|Unresolved" -A4 build.log | tail -60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MYOSHIKU-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
